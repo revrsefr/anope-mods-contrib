@@ -34,7 +34,7 @@ Notes:
 ## Security / auth
 
 - [m_apiauth](https://github.com/revrsefr/anope-mods-contrib/wiki/m_apiauth) — authenticate against an external HTTP API (JWT + optional email).
-- [m_secure](https://github.com/revrsefr/anope-mods-contrib/wiki/m_secure) — proxy detection using proxycheck.io.
+- [m_secure](https://github.com/revrsefr/anope-mods-contrib/wiki/m_secure) — proxy detection using proxycheck.io or VPNDetection.
 - [m_sqlauth](https://github.com/revrsefr/anope-mods-contrib/wiki/m_sqlauth) — authenticate against an SQL database (and auto-create/update accounts).
 
 ## Messaging / notices

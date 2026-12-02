@@ -1,6 +1,6 @@
 # m_secure
 
-Proxy detection using proxycheck.io. Kills users detected as proxies and can log to a channel.
+Proxy detection using proxycheck.io (default) or VPNDetection. Kills users detected as proxies and can log to a channel.
 Creates a `SeCuRe` service bot.
 
 Extra deps:
@@ -13,8 +13,17 @@ Config:
 module {
 	name = "m_secure"
 
-	# Required.
+	# Which service checks connecting IPs: "proxycheck" (default) or "vpndetection".
+	provider = "proxycheck"
+
+	# Required when provider is "proxycheck".
 	proxycheck_api_key = "your-proxycheck-io-key"
+
+	# Optional when provider is "vpndetection", it answers without a key.
+	# With a key, the proxy flags are checked as well.
+	# Terms: https://vpndetection.io/terms
+	# Privacy: https://vpndetection.io/privacy
+	#vpndetection_api_key = "your-vpndetection-key"
 
 	# Optional logging channel (SeCuRe bot joins it).
 	log_channel = "#services"  # default

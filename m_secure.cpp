@@ -1,7 +1,7 @@
 /*
 2024 Jean "reverse" Chevronnet
 Module for Anope IRC Services v2.1.
-SeCuRe will ban any proxy IPs using proxycheck.io API.
+SeCuRe will ban any proxy IPs using the proxycheck.io or VPNDetection API.
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -56,7 +56,9 @@ class SeCuReModule : public Module
 {
 	BotInfo *secureBot = nullptr;
 	ProxyCache proxyCache;
+	std::string provider;
 	std::string proxycheck_api_key;
+	std::string vpndetection_api_key;
 	std::string log_channel_name;
 	std::set<std::string> whitelisted_servers;
 	std::string wildcard_server;
@@ -69,7 +71,7 @@ public:
 		this->SetVersion("1.0");
 		// Check API key and log channel on module load
 		Configuration::Block &config = Config->GetModule(this);
-		this->proxycheck_api_key = config.Get<const Anope::string>("proxycheck_api_key", "").str();
+		LoadProviderConfig(config);
 		this->log_channel_name = config.Get<const Anope::string>("log_channel", "#services").str();
 		this->wildcard_server = config.Get<const Anope::string>("wildcard_server", "").str();
 		// Load whitelist_servers from config (space or comma separated)
@@ -84,15 +86,30 @@ public:
 		}
 		std::string last = whitelist.substr(start);
 		if (!last.empty()) whitelisted_servers.insert(last);
-		if (this->proxycheck_api_key.empty()) {
-			throw ModuleException("m_secure: proxycheck_api_key is not set in anope.conf, refusing to load.");
-		}
+		CheckProviderConfig("load");
+	}
+
+	// Read the provider and its API keys from the module block
+	void LoadProviderConfig(Configuration::Block &config)
+	{
+		this->provider = config.Get<const Anope::string>("provider", "proxycheck").str();
+		this->proxycheck_api_key = config.Get<const Anope::string>("proxycheck_api_key", "").str();
+		this->vpndetection_api_key = config.Get<const Anope::string>("vpndetection_api_key", "").str();
+	}
+
+	// proxycheck.io needs a key, VPNDetection answers without one
+	void CheckProviderConfig(const std::string &action)
+	{
+		if (this->provider != "proxycheck" && this->provider != "vpndetection")
+			throw ModuleException("m_secure: provider must be \"proxycheck\" or \"vpndetection\", refusing to " + action + ".");
+		if (this->provider == "proxycheck" && this->proxycheck_api_key.empty())
+			throw ModuleException("m_secure: proxycheck_api_key is not set in anope.conf, refusing to " + action + ".");
 	}
 
 	void OnReload(Configuration::Conf &conf)
 	{
 		Configuration::Block &config = conf.GetModule(this);
-		this->proxycheck_api_key = config.Get<const Anope::string>("proxycheck_api_key", "").str();
+		LoadProviderConfig(config);
 		this->log_channel_name = config.Get<const Anope::string>("log_channel", "#services").str();
 		this->wildcard_server = config.Get<const Anope::string>("wildcard_server", "").str();
 		// Reload whitelist_servers
@@ -107,9 +124,7 @@ public:
 		}
 		std::string last = whitelist.substr(start);
 		if (!last.empty()) whitelisted_servers.insert(last);
-		if (this->proxycheck_api_key.empty()) {
-			throw ModuleException("m_secure: proxycheck_api_key is not set in anope.conf, refusing to reload.");
-		}
+		CheckProviderConfig("reload");
 		CreateBot();
 	}
 
@@ -171,6 +186,25 @@ public:
 		return size * nmemb;
 	}
 
+	// cURL HTTP GET shared by the providers. Returns false on a transport error.
+	static bool HttpGet(const std::string& url, const std::string& bearer_key, std::string& response, long& http_code) {
+		CURL* curl = curl_easy_init();
+		if (!curl) return false;
+		struct curl_slist* headers = nullptr;
+		if (!bearer_key.empty())
+			headers = curl_slist_append(headers, ("Authorization: Bearer " + bearer_key).c_str());
+		curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+		if (headers)
+			curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+		curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, CurlWriteCallback);
+		curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+		CURLcode res = curl_easy_perform(curl);
+		curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+		curl_slist_free_all(headers);
+		curl_easy_cleanup(curl);
+		return res == CURLE_OK;
+	}
+
 	// Proxy check logic using proxycheck.io
 	bool IsProxyIP(const std::string& ip, ProxyCache& cache, const std::string& api_key) {
 		bool cached_result;
@@ -178,15 +212,9 @@ public:
 			return cached_result;
 
 		std::string url = "https://proxycheck.io/v2/" + ip + "?key=" + api_key + "&vpn=1&asn=1&node=1&inf=1";
-		CURL* curl = curl_easy_init();
-		if (!curl) return false;
 		std::string response;
-		curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-		curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, CurlWriteCallback);
-		curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
-		CURLcode res = curl_easy_perform(curl);
-		curl_easy_cleanup(curl);
-		if (res != CURLE_OK) return false;
+		long http_code = 0;
+		if (!HttpGet(url, "", response, http_code)) return false;
 
 		// Parse JSON response robustly
 		try {
@@ -204,6 +232,41 @@ public:
 		}
 		cache.set(ip, false);
 		return false;
+	}
+
+	// VPNDetection flags are top-level booleans. The proxy flags are absent without a key.
+	static bool IsFlaggedByVPNDetection(const nlohmann::json& json) {
+		for (const char* field : {"is_vpn", "is_tor", "is_relay", "is_resproxy", "is_dcproxy", "is_pubproxy"}) {
+			auto it = json.find(field);
+			if (it != json.end() && it->is_boolean() && it->get<bool>())
+				return true;
+		}
+		return false;
+	}
+
+	// Proxy check logic using VPNDetection, the key is optional
+	bool IsProxyIPVPNDetection(const std::string& ip, ProxyCache& cache, const std::string& api_key) {
+		bool cached_result;
+		if (cache.get(ip, cached_result))
+			return cached_result;
+
+		std::string response;
+		long http_code = 0;
+		if (!HttpGet("https://api.vpndetection.io/" + ip, api_key, response, http_code))
+			return false;
+		// Any non-200 answer is unknown: not cached and nobody is killed
+		if (http_code != 200) {
+			Log(LOG_DEBUG, "m_secure") << "VPNDetection answered HTTP " << http_code << " for " << ip;
+			return false;
+		}
+
+		try {
+			bool is_proxy = IsFlaggedByVPNDetection(nlohmann::json::parse(response));
+			cache.set(ip, is_proxy);
+			return is_proxy;
+		} catch (...) {
+			return false;
+		}
 	}
 
 	// In OnUserConnect, check if secureBot is valid before using it
@@ -224,7 +287,10 @@ public:
 		if (!user->ip.valid() || user->ip.sa.sa_family != AF_INET)
 			return;
 		std::string ip = user->ip.addr().str();
-		if (IsProxyIP(ip, proxyCache, proxycheck_api_key)) {
+		bool is_proxy = (provider == "vpndetection")
+			? IsProxyIPVPNDetection(ip, proxyCache, vpndetection_api_key)
+			: IsProxyIP(ip, proxyCache, proxycheck_api_key);
+		if (is_proxy) {
 			if (secureBot)
 				user->SendMessage(secureBot, "You are connecting from a detected proxy. Please reconnect without a proxy.");
 			user->Kill(Me, "Proxy detected by SeCuRe");
